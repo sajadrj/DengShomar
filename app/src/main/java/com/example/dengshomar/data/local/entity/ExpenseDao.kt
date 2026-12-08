@@ -17,7 +17,7 @@ interface ExpenseDao {
 
     // ثبت هزینه جدید
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertExpense(expense: ExpenseEntity)
+    suspend fun insertExpense(expense: ExpenseEntity): Long
 
     @Delete
     suspend fun deleteExpense(expense: ExpenseEntity)

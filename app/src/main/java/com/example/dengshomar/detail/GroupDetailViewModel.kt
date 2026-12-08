@@ -5,6 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.dengshomar.data.local.AppDatabase
 import com.example.dengshomar.data.local.entity.ExpenseEntity
+import com.example.dengshomar.data.local.entity.ExpenseItemAssignmentEntity
+import com.example.dengshomar.data.local.entity.ExpenseItemEntity
 import com.example.dengshomar.data.local.entity.MemberEntity
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -18,12 +20,20 @@ data class SettlementTransaction(
     val amount: Double          // مبلغ پرداختی
 )
 
+data class ExpenseItemInput(
+    val name: String,
+    val price: Double,
+    val assignedMemberIds: List<Long>
+)
+
 class GroupDetailViewModel(
     application: Application,
     val groupId: Long
 ) : AndroidViewModel(application) {
 
     private val memberDao = AppDatabase.getDatabase(application).memberDao()
+    private val expenseDao = AppDatabase.getDatabase(application).expenseDao()
+    private val expenseItemDao = AppDatabase.getDatabase(application).expenseItemDao()
 
     val members: StateFlow<List<MemberEntity>> = memberDao.getMembersForGroup(groupId)
         .stateIn(
@@ -44,10 +54,6 @@ class GroupDetailViewModel(
         }
     }
 
-    // گرفتن DAO هزینه‌ها
-    private val expenseDao = AppDatabase.getDatabase(application).expenseDao()
-
-    // لیست هزینه‌های این گروه به صورت زنده
     val expenses: StateFlow<List<ExpenseEntity>> = expenseDao.getExpensesForGroup(groupId)
         .stateIn(
             scope = viewModelScope,
@@ -55,45 +61,108 @@ class GroupDetailViewModel(
             initialValue = emptyList()
         )
 
-    // تابع ثبت هزینه جدید
-    fun addExpense(title: String, amount: Double, paidByMemberId: Long) {
-        if (title.isNotBlank() && amount > 0) {
+    // ثبت هزینه جدید (ساده یا آیتم‌محور / اقلامی)
+    fun addExpense(
+        title: String,
+        amount: Double,
+        paidByMemberId: Long,
+        items: List<ExpenseItemInput> = emptyList()
+    ) {
+        if (title.isNotBlank() && (amount > 0 || items.isNotEmpty())) {
             viewModelScope.launch {
+                val totalAmount = if (items.isNotEmpty()) items.sumOf { it.price } else amount
                 val newExpense = ExpenseEntity(
                     groupId = groupId,
                     title = title,
-                    amount = amount,
+                    amount = totalAmount,
                     paidByMemberId = paidByMemberId,
                     date = System.currentTimeMillis()
                 )
-                expenseDao.insertExpense(newExpense)
+                val expenseId = expenseDao.insertExpense(newExpense)
+
+                if (items.isNotEmpty()) {
+                    items.forEach { itemInput ->
+                        val itemEntity = ExpenseItemEntity(
+                            expenseId = expenseId,
+                            name = itemInput.name,
+                            price = itemInput.price
+                        )
+                        val itemId = expenseItemDao.insertItem(itemEntity)
+                        itemInput.assignedMemberIds.forEach { memberId ->
+                            val assignment = ExpenseItemAssignmentEntity(
+                                expenseId = expenseId,
+                                itemId = itemId,
+                                memberId = memberId
+                            )
+                            expenseItemDao.insertAssignment(assignment)
+                        }
+                    }
+                }
             }
         }
     }
 
-    // محاسبه بدهی و طلب (تراز مالی) هر شخص به صورت زنده
-    val memberBalances: StateFlow<Map<String, Double>> = combine(members, expenses) { memberList, expenseList ->
-        val totalExpense = expenseList.sumOf { it.amount }
+    // محاسبه بدهی و طلب (تراز مالی) هر شخص به صورت زنده (پشتیبانی از اقلام و سهم‌بندی)
+    val memberBalances: StateFlow<Map<String, Double>> = combine(
+        members,
+        expenses,
+        expenseItemDao.getItemsForGroup(groupId),
+        expenseItemDao.getAssignmentsForGroup(groupId)
+    ) { memberList, expenseList, itemList, assignmentList ->
         val memberCount = memberList.size
-
         if (memberCount == 0) return@combine emptyMap<String, Double>()
 
-        val fairShare = totalExpense / memberCount
-
-        // محاسبه میزان پرداختی هر شخص بر اساس شناسه‌ی عضو
         val paidMap = mutableMapOf<Long, Double>()
-        memberList.forEach { paidMap[it.id] = 0.0 }
-
-        expenseList.forEach { expense ->
-            val currentPaid = paidMap[expense.paidByMemberId] ?: 0.0
-            paidMap[expense.paidByMemberId] = currentPaid + expense.amount
+        val shareMap = mutableMapOf<Long, Double>()
+        memberList.forEach {
+            paidMap[it.id] = 0.0
+            shareMap[it.id] = 0.0
         }
 
-        // نگاشت نام عضو به تراز مالی نهایی
+        // نگاشت آیتم‌ها به تفکیک expenseId
+        val itemsByExpense = itemList.groupBy { it.expenseId }
+        // نگاشت تخصیص‌ها به تفکیک itemId
+        val assignmentsByItem = assignmentList.groupBy { it.itemId }
+
+        expenseList.forEach { expense ->
+            val paid = paidMap[expense.paidByMemberId] ?: 0.0
+            paidMap[expense.paidByMemberId] = paid + expense.amount
+
+            val expenseItems = itemsByExpense[expense.id] ?: emptyList()
+            if (expenseItems.isNotEmpty()) {
+                // محاسبه سهم بر اساس اقلام
+                expenseItems.forEach { item ->
+                    val itemAssignments = assignmentsByItem[item.id] ?: emptyList()
+                    if (itemAssignments.isNotEmpty()) {
+                        val sharePerMember = item.price / itemAssignments.size
+                        itemAssignments.forEach { assignment ->
+                            val currentShare = shareMap[assignment.memberId] ?: 0.0
+                            shareMap[assignment.memberId] = currentShare + sharePerMember
+                        }
+                    } else {
+                        // اگر کسی تخصیص نیافته بود، بین همه تقسیم شود
+                        val sharePerMember = item.price / memberCount
+                        memberList.forEach { member ->
+                            val currentShare = shareMap[member.id] ?: 0.0
+                            shareMap[member.id] = currentShare + sharePerMember
+                        }
+                    }
+                }
+            } else {
+                // هزینه ساده (بدون اقلام): تقسیم مساوی بین همه اعضا
+                val sharePerMember = expense.amount / memberCount
+                memberList.forEach { member ->
+                    val currentShare = shareMap[member.id] ?: 0.0
+                    shareMap[member.id] = currentShare + sharePerMember
+                }
+            }
+        }
+
         val balanceMap = mutableMapOf<String, Double>()
         memberList.forEach { member ->
             val paid = paidMap[member.id] ?: 0.0
-            balanceMap[member.name] = paid - fairShare
+            val share = shareMap[member.id] ?: 0.0
+            balanceMap[member.name] = paid - share
         }
 
         balanceMap
@@ -103,35 +172,23 @@ class GroupDetailViewModel(
         initialValue = emptyMap()
     )
 
-    // محاسبه تراکنش‌های پیشنهادی برای تسویه حساب (کی به کی چقدر بدهد)
-    val settlementTransactions: StateFlow<List<SettlementTransaction>> = combine(members, expenses) { memberList, expenseList ->
-        val totalExpense = expenseList.sumOf { it.amount }
-        val memberCount = memberList.size
-
-        if (memberCount == 0) return@combine emptyList<SettlementTransaction>()
-
-        val fairShare = totalExpense / memberCount
-
-        val paidMap = mutableMapOf<Long, Double>()
-        memberList.forEach { paidMap[it.id] = 0.0 }
-
-        expenseList.forEach { expense ->
-            val currentPaid = paidMap[expense.paidByMemberId] ?: 0.0
-            paidMap[expense.paidByMemberId] = currentPaid + expense.amount
-        }
+    // محاسبه تراکنش‌های پیشنهادی برای تسویه حساب
+    val settlementTransactions: StateFlow<List<SettlementTransaction>> = combine(
+        members,
+        memberBalances
+    ) { memberList, balances ->
+        if (memberList.isEmpty()) return@combine emptyList<SettlementTransaction>()
 
         class PersonBalance(val name: String, var netBalance: Double)
 
-        val debtors = mutableListOf<PersonBalance>()   // بدهکاران (مقدار بدهی به صورت مثبت)
-        val creditors = mutableListOf<PersonBalance>() // طلبکاران
+        val debtors = mutableListOf<PersonBalance>()
+        val creditors = mutableListOf<PersonBalance>()
 
-        memberList.forEach { member ->
-            val paid = paidMap[member.id] ?: 0.0
-            val net = paid - fairShare
-            if (net < -0.01) {
-                debtors.add(PersonBalance(member.name, -net))
-            } else if (net > 0.01) {
-                creditors.add(PersonBalance(member.name, net))
+        balances.forEach { (name, balance) ->
+            if (balance < -0.01) {
+                debtors.add(PersonBalance(name, -balance))
+            } else if (balance > 0.01) {
+                creditors.add(PersonBalance(name, balance))
             }
         }
 
@@ -157,12 +214,8 @@ class GroupDetailViewModel(
             debtor.netBalance -= amount
             creditor.netBalance -= amount
 
-            if (debtor.netBalance < 0.01) {
-                debtorIndex++
-            }
-            if (creditor.netBalance < 0.01) {
-                creditorIndex++
-            }
+            if (debtor.netBalance < 0.01) debtorIndex++
+            if (creditor.netBalance < 0.01) creditorIndex++
         }
 
         transactions
@@ -171,11 +224,15 @@ class GroupDetailViewModel(
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
     )
+
     fun deleteExpense(expense: ExpenseEntity) {
         viewModelScope.launch {
+            expenseItemDao.deleteItemsForExpense(expense.id)
+            expenseItemDao.deleteAssignmentsForExpense(expense.id)
             expenseDao.deleteExpense(expense)
         }
     }
+
     fun deleteMember(member: MemberEntity) {
         viewModelScope.launch {
             memberDao.deleteMember(member)

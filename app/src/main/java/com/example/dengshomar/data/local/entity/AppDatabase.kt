@@ -5,19 +5,29 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import com.example.dengshomar.data.local.entity.ExpenseEntity
+import com.example.dengshomar.data.local.entity.ExpenseItemAssignmentEntity
+import com.example.dengshomar.data.local.entity.ExpenseItemEntity
 import com.example.dengshomar.data.local.entity.GroupEntity
 import com.example.dengshomar.data.local.entity.MemberEntity
 
 @Database(
-    entities = [GroupEntity::class, MemberEntity::class, ExpenseEntity::class],
-    version = 1,
+    entities = [
+        GroupEntity::class,
+        MemberEntity::class,
+        ExpenseEntity::class,
+        ExpenseItemEntity::class,
+        ExpenseItemAssignmentEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
 
     abstract fun groupDao(): GroupDao
-    abstract fun memberDao(): MemberDao // <-- این خط را اینجا اضافه کنید
-    abstract fun expenseDao(): ExpenseDao // <-- این خط را اضافه کنید
+    abstract fun memberDao(): MemberDao
+    abstract fun expenseDao(): ExpenseDao
+    abstract fun expenseItemDao(): ExpenseItemDao
+
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -28,7 +38,9 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "deng_shomar_database"
-                ).build()
+                )
+                    .fallbackToDestructiveMigration()
+                    .build()
                 INSTANCE = instance
                 instance
             }
